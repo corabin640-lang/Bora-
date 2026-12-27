@@ -1,0 +1,172 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Hind Siliguri", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Plus Jakarta Sans", "Hind Siliguri", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-obsidian: #08060e;
+  --color-velvet: #100c1b;
+  --color-surface: #151122;
+}
+
+:root {
+  color-scheme: dark;
+  --neon-rose: rgba(244, 63, 142, 0.24);
+  --neon-violet: rgba(139, 92, 246, 0.22);
+  --neon-cyan: rgba(34, 211, 238, 0.14);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background-color: #08060e;
+  color: #f5f3f9;
+  font-family: var(--font-sans);
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Soft subtle luxury neon ambient drift (compositor-only) */
+@keyframes ambient-float-a {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.42;
+  }
+  50% {
+    transform: translate3d(24px, -18px, 0) scale(1.06);
+    opacity: 0.56;
+  }
+}
+
+@keyframes ambient-float-b {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.34;
+  }
+  50% {
+    transform: translate3d(-20px, 22px, 0) scale(1.08);
+    opacity: 0.48;
+  }
+}
+
+@keyframes typing-bounce {
+  0%,
+  60%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.45;
+  }
+  30% {
+    transform: translateY(-4px);
+    opacity: 1;
+  }
+}
+
+@keyframes msg-enter {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.ambient-orb-rose {
+  animation: ambient-float-a 16s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.ambient-orb-violet {
+  animation: ambient-float-b 20s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.typing-dot {
+  animation: typing-bounce 1.25s ease-in-out infinite;
+}
+
+.typing-dot:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.typing-dot:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+.msg-enter {
+  animation: msg-enter 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Safe area helpers for Android Web-to-APK / iOS standalone */
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Refined sleek dark scrollbars */
+.chat-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.chat-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.chat-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.11);
+  border-radius: 9999px;
+}
+
+.chat-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(244, 114, 182, 0.35);
+}
+
+/* Hide scrollbar on horizontal quick reply chips while staying scrollable */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Subtle Messenger user bubble gradient */
+.messenger-user-bubble {
+  background: linear-gradient(135deg, #be185d 0%, #9333ea 58%, #6d28d9 100%);
+  box-shadow: 0 6px 24px -10px rgba(219, 39, 119, 0.55);
+}
+
+/* Subtle neon rim on focused composer */
+.composer-shell:focus-within {
+  border-color: rgba(244, 114, 182, 0.48);
+  box-shadow:
+    0 0 0 1px rgba(244, 114, 182, 0.18),
+    0 0 28px -8px rgba(192, 38, 211, 0.32);
+}
+
+/* Premium badge soft luminescence */
+.premium-badge-glow {
+  box-shadow: 0 0 16px -2px rgba(244, 114, 182, 0.55);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ambient-orb-rose,
+  .ambient-orb-violet,
+  .typing-dot,
+  .msg-enter {
+    animation: none !important;
+  }
+}

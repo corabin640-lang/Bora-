@@ -1,0 +1,6 @@
+{
+  "name": "Nishi AI",
+  "description": "Nishi AI — একটি প্রিমিয়াম, রোমান্টিক, দুষ্টু ও ক্যারিং বাংলা AI গার্লফ্রেন্ড এবং অভিজ্ঞ কোডিং ও Google সার্চ সহকারী।",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
