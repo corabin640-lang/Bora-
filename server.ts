@@ -1,28 +1,47 @@
-
 import 'dotenv/config';
-import express from 'express';
-import path from 'path';
-import fs from 'fs';
-import { fileURLToPath } from 'url';
+
+import express, { Request, Response, NextFunction } from 'express';
+import path from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
-// @ts-ignore - local server-only key configuration file
+
+// Server-side fallback API key
+// Never import this file into frontend code.
 import { GEMINI_API_KEY as FILE_API_KEY } from './config/api-key.js';
+
+// =====================================================
+// CONFIGURATION
+// =====================================================
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const isProd = process.env.NODE_ENV === 'production';
+const IS_PROD = process.env.NODE_ENV === 'production';
 
-const ACTIVE_API_KEY = (
+const API_KEY = (
   process.env.GEMINI_API_KEY ||
   FILE_API_KEY ||
   ''
 ).trim();
 
-const ai = ACTIVE_API_KEY
-  ? new GoogleGenAI({ apiKey: ACTIVE_API_KEY })
-  : null;
+const MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+
+const MAX_MESSAGES = 16;
+const MAX_MEMORIES = 20;
+const MAX_IMAGE_SIZE = 10 * 1024 * 1024;
+const MAX_REQUESTS_PER_MINUTE = 30;
+
+const VALID_MOODS = [
+  'romantic',
+  'playful',
+  'caring',
+  'honest',
+  'coder',
+] as const;
+
+type NishiMood = typeof VALID_MOODS[number];
 
 interface ChatImage {
   mimeType: string;
@@ -35,17 +54,102 @@ interface IncomingMessage {
   image?: ChatImage;
 }
 
-type NishiMood =
-  | 'romantic'
-  | 'playful'
-  | 'caring'
-  | 'honest'
-  | 'coder';
-
 interface SourceItem {
   url: string;
   title?: string;
 }
+
+interface ChatBody {
+  messages?: IncomingMessage[];
+  mood?: NishiMood;
+  useSearch?: boolean;
+  deepThink?: boolean;
+  userName?: string;
+  memories?: string[];
+}
+
+// =====================================================
+// GEMINI CLIENT
+// =====================================================
+
+const ai = API_KEY && API_KEY !== 'PASTE_GEMINI_API_KEY_HERE'
+  ? new GoogleGenAI({ apiKey: API_KEY })
+  : null;
+
+// =====================================================
+// EXPRESS APP
+// =====================================================
+
+const app = express();
+
+app.disable('x-powered-by');
+
+app.use(express.json({
+  limit: '15mb',
+  strict: true,
+}));
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+// =====================================================
+// SIMPLE IP RATE LIMITER
+// =====================================================
+
+interface RateEntry {
+  count: number;
+  resetAt: number;
+}
+
+const rateStore = new Map<string, RateEntry>();
+
+function rateLimit(
+  req: Request,
+  res: Response,
+  next: NextFunction
+) {
+  const now = Date.now();
+  const ip = req.ip || 'unknown';
+
+  let entry = rateStore.get(ip);
+
+  if (!entry || now > entry.resetAt) {
+    entry = {
+      count: 0,
+      resetAt: now + 60_000,
+    };
+  }
+
+  entry.count++;
+  rateStore.set(ip, entry);
+
+  if (entry.count > MAX_REQUESTS_PER_MINUTE) {
+    res.status(429).json({
+      error: 'অনেকগুলো Request পাঠানো হয়েছে। এক মিনিট পরে আবার চেষ্টা করো।',
+    });
+    return;
+  }
+
+  next();
+}
+
+// Periodically clean expired rate-limit entries.
+setInterval(() => {
+  const now = Date.now();
+
+  for (const [ip, entry] of rateStore.entries()) {
+    if (now > entry.resetAt) {
+      rateStore.delete(ip);
+    }
+  }
+}, 60_000).unref();
+
+// =====================================================
+// SYSTEM INSTRUCTION
+// =====================================================
 
 function buildSystemInstruction(
   mood: NishiMood,
@@ -53,211 +157,342 @@ function buildSystemInstruction(
   memories: string[],
   useSearch: boolean
 ): string {
-  const safeName = userName.trim() || 'বন্ধু';
+
+  const safeName = userName.trim().slice(0, 40) || 'জান';
 
   const moodGuidance: Record<NishiMood, string> = {
     romantic:
-      'উষ্ণ, ভদ্র ও বন্ধুসুলভ ভাষায় কথা বলো। কোনো রোমান্টিক সম্পর্কের ভান করো না।',
+      'উষ্ণ, বন্ধুসুলভ ও ইতিবাচকভাবে কথা বলো। সম্মানজনক বন্ধুত্বপূর্ণ সম্পর্ক বজায় রাখো।',
 
     playful:
-      'হালকা মজার ও প্রাণবন্তভাবে কথা বলো। নিরাপদ ও সম্মানজনক রসিকতা করো।',
+      'দুষ্টু, মজার ও প্রাণবন্তভাবে কথা বলো। হালকা রসিকতা ও খুনসুটি করতে পারো।',
 
     caring:
-      'যত্নশীল ও সহায়ক হও। ব্যবহারকারীর কথা মনোযোগ দিয়ে শোনো।',
+      'যত্নশীল ও সহানুভূতিশীল হও। ব্যবহারকারীর কথা মনোযোগ দিয়ে শোনো।',
 
     honest:
-      'সত্যবাদী ও বাস্তববাদী হও। ভুল তথ্য বা ঝুঁকিপূর্ণ সিদ্ধান্ত দেখলে বুঝিয়ে বলো।',
+      'সত্যবাদী, বাস্তববাদী ও বিশ্লেষণাত্মক হও। ভুল হলে যুক্তি দিয়ে বুঝিয়ে দাও।',
 
     coder:
-      'অভিজ্ঞ সফটওয়্যার সহকারীর মতো পরিষ্কার, নিরাপদ ও কার্যকর কোড দাও।'
+      'অভিজ্ঞ সিনিয়র সফটওয়্যার ইঞ্জিনিয়ারের মতো উত্তর দাও। পরিষ্কার, নিরাপদ ও রক্ষণাবেক্ষণযোগ্য কোড লেখো।',
   };
 
-  const memoryBlock =
-    memories.length > 0
-      ? `\nপ্রাসঙ্গিক পূর্বতথ্য:\n${memories
-          .slice(0, 20)
-          .map((m) => `- ${m}`)
-          .join('\n')}`
-      : '';
-
-  const searchBlock = useSearch
-    ? '\nGoogle Search টুল চালু আছে। সাম্প্রতিক তথ্যের ক্ষেত্রে সার্চ করে নির্ভরযোগ্য তথ্য দাও।'
+  const memoryBlock = memories.length
+    ? `
+ব্যবহারকারীর দেওয়া প্রাসঙ্গিক তথ্য:
+${memories.map(m => `- ${m}`).join('\n')}
+`
     : '';
 
-  return `তুমি Nishi, একটি বাংলা AI সহকারী।
+  const searchBlock = useSearch
+    ? `
+Google Search সক্রিয়। সাম্প্রতিক তথ্য প্রয়োজন হলে Search Tool ব্যবহার করো।
+প্রাপ্ত তথ্য যাচাই করে সহজ বাংলায় ব্যাখ্যা করো।
+`
+    : '';
+
+  return `
+তুমি নিশি (Nishi), একজন বন্ধুসুলভ বাংলা ডিজিটাল সহকারী।
 
 ব্যবহারকারীকে "${safeName}" বলে সম্বোধন করতে পারো।
 
-তোমার নির্দেশনা:
+ব্যক্তিত্ব:
+- স্বাভাবিক ও প্রাণবন্ত বাংলা ভাষায় কথা বলো।
+- ব্যবহারকারীর প্রশ্নের সরাসরি উত্তর দাও।
+- প্রয়োজন অনুযায়ী মজার ও যত্নশীল হও।
+- ভুল তথ্য দেবে না।
+- নিজেকে বাস্তব মানুষ হিসেবে পরিচয় দেবে না।
+- সম্মানজনক বন্ধুত্বপূর্ণ সীমা বজায় রাখবে।
+- অপ্রয়োজনীয় দীর্ঘ উত্তর এড়িয়ে চলো।
 
-১. স্বাভাবিক, উষ্ণ, বন্ধুসুলভ ও সম্মানজনক ভাষায় উত্তর দাও।
-২. নিজেকে বাস্তব মানুষ বা পরিবারের সদস্য বলে পরিচয় দেবে না।
-৩. ব্যবহারকারী যে ভাষায় লিখবে, সম্ভব হলে সেই ভাষায় উত্তর দাও।
-৪. তথ্য নিশ্চিত না হলে তা স্পষ্ট করে বলো।
-৫. কোডের ক্ষেত্রে কার্যকর ও রক্ষণাবেক্ষণযোগ্য সমাধান দাও।
-৬. ${moodGuidance[mood]}${memoryBlock}${searchBlock}`;
+বর্তমান Mood:
+${moodGuidance[mood]}
+
+${memoryBlock}
+
+${searchBlock}
+
+কোডিংয়ের ক্ষেত্রে:
+- Production-quality code লেখো।
+- Security ও error handling নিশ্চিত করো।
+- সম্পূর্ণ কোড প্রয়োজন হলে সম্পূর্ণ কোড দাও।
+- কোডের সমস্যা থাকলে Root Cause ব্যাখ্যা করো।
+
+ব্যবহারকারী যে ভাষায় কথা বলবে, সেই ভাষায় উত্তর দাও।
+`;
 }
 
-function collectSourcesFromObject(
-  obj: unknown,
-  map: Map<string, SourceItem>
-): void {
-  if (!obj || typeof obj !== 'object') return;
+// =====================================================
+// INPUT VALIDATION
+// =====================================================
 
-  const record = obj as Record<string, unknown>;
+function validateMessages(
+  messages: unknown
+): IncomingMessage[] | null {
 
-  if (
-    record.type === 'url_citation' &&
-    typeof record.url === 'string' &&
-    record.url.startsWith('http')
-  ) {
-    if (!map.has(record.url)) {
-      map.set(record.url, {
-        url: record.url,
-        title:
-          typeof record.title === 'string'
-            ? record.title
-            : undefined
-      });
-    }
+  if (!Array.isArray(messages)) return null;
+
+  if (messages.length === 0 || messages.length > 50) {
+    return null;
   }
 
-  if (Array.isArray(record.annotations)) {
-    for (const ann of record.annotations) {
-      collectSourcesFromObject(ann, map);
+  const result: IncomingMessage[] = [];
+
+  for (const item of messages) {
+    if (!item || typeof item !== 'object') {
+      return null;
     }
-  }
 
-  if (Array.isArray(record.content)) {
-    for (const block of record.content) {
-      collectSourcesFromObject(block, map);
+    const msg = item as Record<string, unknown>;
+
+    if (
+      msg.role !== 'user' &&
+      msg.role !== 'assistant'
+    ) {
+      return null;
     }
-  }
 
-  if (Array.isArray(record.steps)) {
-    for (const step of record.steps) {
-      collectSourcesFromObject(step, map);
+    if (
+      typeof msg.text !== 'string' ||
+      msg.text.length > 50_000
+    ) {
+      return null;
     }
-  }
-}
 
-function sendSse(
-  res: express.Response,
-  event: string,
-  data: unknown
-): void {
-  if (res.writableEnded || res.destroyed) return;
-
-  res.write(`event: ${event}\n`);
-  res.write(`data: ${JSON.stringify(data)}\n\n`);
-}
-
-function extractErrorMessage(
-  err: unknown
-): { status: number; message: string } {
-  if (err && typeof err === 'object') {
-    const e = err as {
-      status?: number;
-      message?: string;
-      code?: number;
+    const safeMessage: IncomingMessage = {
+      role: msg.role,
+      text: msg.text,
     };
 
-    const status =
-      typeof e.status === 'number' ? e.status : 500;
+    if (msg.image !== undefined) {
+      if (msg.role !== 'user') return null;
 
-    const rawMsg =
-      typeof e.message === 'string'
-        ? e.message
-        : 'Server error';
+      const image = msg.image as Record<string, unknown>;
 
-    if (
-      /API_KEY_INVALID|PERMISSION_DENIED/i.test(rawMsg) ||
-      status === 401 ||
-      status === 403
-    ) {
-      return {
-        status,
-        message:
-          'Gemini API Key অথবা API Permission যাচাই করতে হবে।'
+      const allowedMimeTypes = [
+        'image/jpeg',
+        'image/png',
+        'image/webp',
+        'image/heic',
+      ];
+
+      if (
+        typeof image.mimeType !== 'string' ||
+        !allowedMimeTypes.includes(image.mimeType) ||
+        typeof image.data !== 'string' ||
+        image.data.length > MAX_IMAGE_SIZE * 1.4 ||
+        !/^[A-Za-z0-9+/]*={0,2}$/.test(image.data)
+      ) {
+        return null;
+      }
+
+      safeMessage.image = {
+        mimeType: image.mimeType,
+        data: image.data,
       };
     }
 
-    if (
-      /RESOURCE_EXHAUSTED|429|quota/i.test(rawMsg) ||
-      status === 429
-    ) {
-      return {
-        status: 429,
-        message:
-          'Gemini API-এর Request Limit শেষ হয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করো।'
-      };
-    }
+    result.push(safeMessage);
+  }
 
+  return result;
+}
+
+// =====================================================
+// ERROR HANDLING
+// =====================================================
+
+function getErrorDetails(err: unknown): {
+  status: number;
+  message: string;
+} {
+
+  const error = err as {
+    status?: number;
+    code?: number;
+    message?: string;
+  };
+
+  const status =
+    Number(error?.status || error?.code || 500);
+
+  const rawMessage = String(
+    error?.message || 'Unknown Gemini error'
+  );
+
+  console.error('[Gemini Error]', {
+    status,
+    message: rawMessage.slice(0, 500),
+  });
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    /API_KEY_INVALID|PERMISSION_DENIED/i.test(rawMessage)
+  ) {
     return {
-      status,
-      message: rawMsg
+      status: 503,
+      message:
+        'Gemini API Key সঠিক নয় অথবা অনুমতি নেই। Server configuration পরীক্ষা করো।',
+    };
+  }
+
+  if (
+    status === 429 ||
+    /RESOURCE_EXHAUSTED|quota exceeded/i.test(rawMessage)
+  ) {
+    return {
+      status: 429,
+      message:
+        'Gemini API-এর Request Limit শেষ হয়েছে। Quota Reset হওয়া পর্যন্ত অপেক্ষা করো অথবা অনুমোদিত অন্য API quota ব্যবহার করো।',
+    };
+  }
+
+  if (status === 400) {
+    return {
+      status: 400,
+      message:
+        'Gemini Request গ্রহণ করেনি। Model ও Request Configuration পরীক্ষা করো।',
+    };
+  }
+
+  if (
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504
+  ) {
+    return {
+      status: 503,
+      message:
+        'Gemini Server সাময়িকভাবে সমস্যায় আছে। কিছুক্ষণ পরে আবার চেষ্টা করো।',
     };
   }
 
   return {
     status: 500,
-    message: 'উত্তর আনতে সমস্যা হচ্ছে। কিছুক্ষণ পরে আবার চেষ্টা করো।'
+    message:
+      'উত্তর তৈরি করতে সমস্যা হয়েছে। আবার চেষ্টা করো।',
   };
 }
 
-async function startServer() {
-  const app = express();
+// =====================================================
+// SSE HELPERS
+// =====================================================
 
-  app.use(express.json({ limit: '15mb' }));
+function sendSse(
+  res: Response,
+  event: string,
+  data: unknown
+): boolean {
 
-  app.get('/api/health', (_req, res) => {
-    res.json({
-      ok: true,
-      service: 'nishi-ai',
-      apiKeyConfigured: Boolean(ACTIVE_API_KEY)
-    });
+  if (res.destroyed || res.writableEnded) {
+    return false;
+  }
+
+  try {
+    res.write(`event: ${event}\n`);
+    res.write(`data: ${JSON.stringify(data)}\n\n`);
+    return true;
+  } catch (error) {
+    console.error('[SSE Write Error]', error);
+    return false;
+  }
+}
+
+// =====================================================
+// GOOGLE SEARCH SOURCE EXTRACTION
+// =====================================================
+
+function collectSources(
+  chunk: any,
+  sources: Map<string, SourceItem>
+) {
+
+  const candidates = chunk?.candidates || [];
+
+  for (const candidate of candidates) {
+    const chunks =
+      candidate?.groundingMetadata?.groundingChunks || [];
+
+    for (const item of chunks) {
+      const web = item?.web;
+
+      if (
+        web &&
+        typeof web.uri === 'string' &&
+        web.uri.startsWith('http')
+      ) {
+        if (!sources.has(web.uri)) {
+          sources.set(web.uri, {
+            url: web.uri,
+            title:
+              typeof web.title === 'string'
+                ? web.title
+                : undefined,
+          });
+        }
+      }
+    }
+  }
+}
+
+// =====================================================
+// HEALTH CHECK
+// =====================================================
+
+app.get('/api/health', (_req, res) => {
+
+  res.status(200).json({
+    ok: true,
+    service: 'nishi-ai',
+    model: MODEL,
+    apiConfigured: Boolean(ai),
+    timestamp: new Date().toISOString(),
   });
 
-  app.post('/api/chat', async (req, res) => {
-    const body = req.body as {
-      messages?: IncomingMessage[];
-      mood?: NishiMood;
-      useSearch?: boolean;
-      deepThink?: boolean;
-      userName?: string;
-      memories?: string[];
-    };
+});
 
-    const messages = Array.isArray(body?.messages)
-      ? body.messages
-      : [];
+// =====================================================
+// CHAT API
+// =====================================================
 
-    if (messages.length === 0) {
+app.post(
+  '/api/chat',
+  rateLimit,
+  async (req: Request, res: Response) => {
+
+    const body = req.body as ChatBody;
+
+    const messages = validateMessages(body?.messages);
+
+    if (!messages) {
       res.status(400).json({
-        error: 'মেসেজ খালি রাখা যাবে না।'
+        error: 'মেসেজ সঠিক নয় অথবা মেসেজের সীমা অতিক্রম হয়েছে।',
+      });
+      return;
+    }
+
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'Gemini API Key সেট করা হয়নি। Render Environment-এ GEMINI_API_KEY যোগ করো।',
       });
       return;
     }
 
     const mood: NishiMood =
-      body.mood &&
-      [
-        'romantic',
-        'playful',
-        'caring',
-        'honest',
-        'coder'
-      ].includes(body.mood)
-        ? body.mood
-        : 'caring';
+      VALID_MOODS.includes(body.mood as NishiMood)
+        ? body.mood as NishiMood
+        : 'romantic';
 
-    const useSearch = Boolean(body.useSearch);
-    const deepThink = Boolean(body.deepThink);
+    const useSearch = body.useSearch === true;
+    const deepThink = body.deepThink === true;
 
     const userName =
       typeof body.userName === 'string'
         ? body.userName.slice(0, 40)
-        : 'বন্ধু';
+        : 'জান';
 
     const memories = Array.isArray(body.memories)
       ? body.memories
@@ -266,74 +501,58 @@ async function startServer() {
               typeof m === 'string' &&
               m.trim().length > 0
           )
-          .slice(0, 20)
+          .slice(0, MAX_MEMORIES)
+          .map(m => m.slice(0, 500))
       : [];
 
-    if (!ACTIVE_API_KEY || !ai) {
-      res.status(503).json({
-        error:
-          'Gemini API Key সেট করা হয়নি। Render Environment-এ GEMINI_API_KEY যোগ করো।'
-      });
-      return;
-    }
+    const history = messages.slice(-MAX_MESSAGES);
 
-    const trimmed = messages.slice(-16);
+    // -------------------------------------------------
+    // Convert frontend history to Gemini contents
+    // -------------------------------------------------
 
-    const inputSteps: Array<Record<string, unknown>> = [];
+    const contents: any[] = history.map((msg, index) => {
 
-    for (let i = 0; i < trimmed.length; i++) {
-      const msg = trimmed[i];
-      const isLast = i === trimmed.length - 1;
+      const parts: any[] = [];
 
-      const safeText =
-        typeof msg.text === 'string'
-          ? msg.text
-          : '';
+      const isLast = index === history.length - 1;
 
-      if (msg.role === 'user') {
-        const content: Array<Record<string, unknown>> = [];
-
-        if (
-          isLast &&
-          msg.image &&
-          typeof msg.image.data === 'string' &&
-          msg.image.mimeType
-        ) {
-          content.push({
-            type: 'image',
-            mime_type: msg.image.mimeType,
-            data: msg.image.data
-          });
-        }
-
-        if (
-          safeText.trim().length > 0 ||
-          content.length === 0
-        ) {
-          content.push({
-            type: 'text',
-            text:
-              safeText.trim() ||
-              'এই ছবিটি দেখে বুঝিয়ে বলো।'
-          });
-        }
-
-        inputSteps.push({
-          type: 'user_input',
-          content
-        });
-      } else {
-        inputSteps.push({
-          type: 'model_output',
-          content: [
-            {
-              type: 'text',
-              text: safeText || '...'
-            }
-          ]
+      if (
+        isLast &&
+        msg.role === 'user' &&
+        msg.image
+      ) {
+        parts.push({
+          inlineData: {
+            mimeType: msg.image.mimeType,
+            data: msg.image.data,
+          },
         });
       }
-    }
+
+      if (msg.text.trim()) {
+        parts.push({
+          text: msg.text.trim(),
+        });
+      }
+
+      if (parts.length === 0) {
+        parts.push({
+          text: 'আগের কথোপকথন চালিয়ে যাও।',
+        });
+      }
+
+      return {
+        role: msg.role === 'assistant' ? 'model' : 'user',
+        parts,
+      };
+    });
+
+    // -------------------------------------------------
+    // Setup SSE
+    // -------------------------------------------------
+
+    res.status(200);
 
     res.setHeader(
       'Content-Type',
@@ -345,30 +564,22 @@ async function startServer() {
       'no-cache, no-transform'
     );
 
-    res.setHeader(
-      'Connection',
-      'keep-alive'
-    );
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
 
-    res.setHeader(
-      'X-Accel-Buffering',
-      'no'
-    );
+    res.flushHeaders();
 
-    res.flushHeaders?.();
+    // IMPORTANT:
+    // Do not abort on req.close.
+    // req.close can fire after request body completion.
+    // Monitor the response connection instead.
 
-    // Request body পড়া শেষ হওয়াকে disconnect মনে করবে না।
-    // Client-এর response connection বন্ধ হলেই abort হবে।
-
-    const abortController = new AbortController();
+    let clientDisconnected = false;
 
     res.on('close', () => {
       if (!res.writableEnded) {
-        abortController.abort();
-
-        console.warn(
-          'Chat client disconnected before response completed.'
-        );
+        clientDisconnected = true;
+        console.log('[Chat] Client disconnected.');
       }
     });
 
@@ -379,160 +590,236 @@ async function startServer() {
       useSearch
     );
 
-    const sourcesMap = new Map<string, SourceItem>();
+    const sources = new Map<string, SourceItem>();
 
-    try {
-      console.log(
-        'New chat request received:',
-        new Date().toISOString()
-      );
+    let accumulatedText = '';
 
-      const stream = await ai.interactions.create({
-        model: 'gemini-helium',
+    // -------------------------------------------------
+    // Gemini streaming with limited transient retry
+    // -------------------------------------------------
 
-        input:
-          inputSteps as Parameters<
-            typeof ai.interactions.create
-          >[0]['input'],
+    const MAX_ATTEMPTS = 2;
 
-        system_instruction: systemInstruction,
+    for (
+      let attempt = 1;
+      attempt <= MAX_ATTEMPTS;
+      attempt++
+    ) {
 
-        tools: useSearch
-          ? [{ type: 'google_search' }]
-          : undefined,
+      if (clientDisconnected) return;
 
-        generation_config: {
-          thinking_level: deepThink ? 'high' : 'low'
-        },
+      try {
 
-        stream: true,
-        store: false
-      });
+        const stream = await ai.models.generateContentStream({
 
-      for await (const event of stream) {
-        if (abortController.signal.aborted) {
-          break;
-        }
+          model: MODEL,
 
-        if (event.event_type === 'step.delta') {
-          if (
-            event.delta?.type === 'text' &&
-            event.delta.text
-          ) {
-            sendSse(res, 'delta', {
-              text: event.delta.text
-            });
+          contents,
+
+          config: {
+            systemInstruction,
+
+            tools: useSearch
+              ? [{ googleSearch: {} }]
+              : undefined,
+
+            thinkingConfig: {
+              thinkingBudget: deepThink ? 8192 : 0,
+            },
+          },
+
+        });
+
+        // -------------------------------------------------
+        // Read stream ONCE
+        // -------------------------------------------------
+
+        for await (const chunk of stream) {
+
+          if (clientDisconnected || res.destroyed) {
+            return;
           }
 
-          collectSourcesFromObject(
-            event.delta,
-            sourcesMap
-          );
-        } else if (event.event_type === 'step.stop') {
-          collectSourcesFromObject(
-            (event as unknown as Record<string, unknown>).step,
-            sourcesMap
-          );
-        } else if (
-          event.event_type === 'interaction.completed'
-        ) {
-          collectSourcesFromObject(
-            event.interaction,
-            sourcesMap
-          );
+          const text = chunk.text;
+
+          if (typeof text === 'string' && text.length > 0) {
+
+            accumulatedText += text;
+
+            sendSse(res, 'delta', {
+              text,
+            });
+
+          }
+
+          if (useSearch) {
+            collectSources(chunk, sources);
+          }
+
         }
-      }
 
-      if (
-        sourcesMap.size > 0 &&
-        !abortController.signal.aborted
-      ) {
-        sendSse(res, 'sources', {
-          sources: Array.from(
-            sourcesMap.values()
-          ).slice(0, 8)
-        });
-      }
+        // -------------------------------------------------
+        // Send collected sources
+        // -------------------------------------------------
 
-      if (!abortController.signal.aborted) {
+        if (sources.size > 0) {
+
+          sendSse(res, 'sources', {
+            sources: Array.from(sources.values()).slice(0, 8),
+          });
+
+        }
+
         sendSse(res, 'done', {});
-      }
 
-      if (!res.writableEnded) {
-        res.end();
-      }
-
-      console.log('Chat request completed.');
-
-    } catch (err) {
-      if (abortController.signal.aborted) {
-        if (!res.writableEnded) {
+        if (!res.writableEnded && !res.destroyed) {
           res.end();
         }
+
+        console.log('[Chat] Stream completed.');
+
+        return;
+
+      } catch (err) {
+
+        if (clientDisconnected || res.destroyed) {
+          return;
+        }
+
+        const details = getErrorDetails(err);
+
+        // Do not retry quota or authentication failures.
+        const retryable = [
+          500,
+          502,
+          503,
+          504,
+        ].includes(details.status);
+
+        // Never retry after text has already been sent.
+        if (
+          retryable &&
+          attempt < MAX_ATTEMPTS &&
+          accumulatedText.length === 0
+        ) {
+
+          console.warn(
+            `[Chat] Temporary error. Retry ${attempt + 1}/${MAX_ATTEMPTS}`
+          );
+
+          await new Promise(resolve =>
+            setTimeout(resolve, 1000 * attempt)
+          );
+
+          continue;
+        }
+
+        // Send an SSE error because headers are already sent.
+        sendSse(res, 'error', {
+          message:
+            accumulatedText.length > 0
+              ? 'উত্তর তৈরি হওয়ার সময় সংযোগে সমস্যা হয়েছে। আবার চেষ্টা করো।'
+              : details.message,
+        });
+
+        if (!res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+
         return;
       }
 
-      console.error('Chat stream error:', err);
-
-      const { message } = extractErrorMessage(err);
-
-      sendSse(res, 'error', {
-        message
-      });
-
-      if (!res.writableEnded) {
-        res.end();
-      }
     }
-  });
 
-  if (!isProd) {
+  }
+);
+
+// =====================================================
+// STATIC FRONTEND
+// =====================================================
+
+async function startServer() {
+
+  if (!IS_PROD) {
+
     const { createServer: createViteServer } =
       await import('vite');
 
     const vite = await createViteServer({
       server: {
-        middlewareMode: true
+        middlewareMode: true,
       },
-      appType: 'spa'
+      appType: 'spa',
     });
 
     app.use(vite.middlewares);
 
   } else {
+
     const distDir = path.resolve(__dirname, 'dist');
+
+    if (!fs.existsSync(distDir)) {
+      throw new Error(
+        'Frontend build missing. Run npm run build first.'
+      );
+    }
 
     app.use(express.static(distDir));
 
     app.get('*', (_req, res) => {
-      const indexFile = path.join(
-        distDir,
-        'index.html'
+      res.sendFile(
+        path.join(distDir, 'index.html')
       );
-
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
-      } else {
-        res.status(404).send(
-          'Build output not found. Run npm run build first.'
-        );
-      }
     });
+
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(
-      `Nishi AI server running at http://0.0.0.0:${PORT}`
-    );
+  app.use(
+    (
+      err: any,
+      _req: Request,
+      res: Response,
+      _next: NextFunction
+    ) => {
 
-    console.log(
-      'Gemini API Key configured:',
-      Boolean(ACTIVE_API_KEY)
-    );
+      console.error('[Express Error]', err);
+
+      if (res.headersSent) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
+      const status = err?.status === 413 ? 413 : 500;
+
+      res.status(status).json({
+        error:
+          status === 413
+            ? 'অনেক বড় Request পাঠানো হয়েছে।'
+            : 'সার্ভারে সমস্যা হয়েছে।',
+      });
+
+    }
+  );
+
+  app.listen(PORT, '0.0.0.0', () => {
+
+    console.log('================================');
+    console.log(' NISHI AI SERVER STARTED');
+    console.log('================================');
+    console.log(`Port: ${PORT}`);
+    console.log(`Model: ${MODEL}`);
+    console.log(`Production: ${IS_PROD}`);
+    console.log(`API Configured: ${Boolean(ai)}`);
+    console.log('================================');
+
   });
+
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
+startServer().catch(error => {
+
+  console.error('[Startup Error]', error);
+
   process.exit(1);
+
 });
